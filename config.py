@@ -6,9 +6,11 @@ All constants and defaults in one place.
 
 import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 # --- Paths ---
 BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 LOGS_DIR = BASE_DIR / "logs"
 DATA_DIR = BASE_DIR / "data"
 DEBUG_HTML_DIR = BASE_DIR / "debug_html"
@@ -34,7 +36,7 @@ MAX_PAGES = 50
 PAGE_LOAD_WAIT_MS = 2000
 
 # --- Gemini (optional) ---
-GEMINI_MODEL = "gemini-2.0-flash"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
 GEMINI_APPLY_THRESHOLD = 60  # 0-100
 GEMINI_RETRIES = 2
 GEMINI_RETRY_DELAY_SEC = 1
@@ -43,6 +45,8 @@ GEMINI_RETRY_DELAY_SEC = 1
 SENT_JOBS_FILE = DATA_DIR / "sent_jobs.json"
 APPLICATIONS_JSON = DATA_DIR / "applications.json"
 APPLICATIONS_CSV = DATA_DIR / "applications.csv"
+PENDING_JOBS_FILE = DATA_DIR / "pending_jobs.json"
+RUN_LOCK = DATA_DIR / ".run.lock"
 
 # --- Env ---
 def get_env(key: str, default: str = "") -> str:
@@ -55,3 +59,4 @@ GEMINI_API_KEY = get_env("GEMINI_API_KEY")
 LOGS_DIR.mkdir(exist_ok=True)
 DATA_DIR.mkdir(exist_ok=True)
 DEBUG_HTML_DIR.mkdir(exist_ok=True)
+DEBUG_HTML_ENABLED = get_env("DEBUG_HTML_ENABLED").lower() in {"1", "true", "yes"}

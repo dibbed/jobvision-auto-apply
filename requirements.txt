@@ -1,2 +1,4 @@
 playwright>=1.40.0
-google-generativeai>=0.3.0
+google-genai>=1.0,<4
+python-dotenv>=1.0
+filelock>=3.13

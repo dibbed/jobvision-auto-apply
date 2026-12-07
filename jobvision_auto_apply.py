@@ -8,6 +8,9 @@ Uses Playwright for browser automation; optional Gemini for scoring.
 import argparse
 import csv
 import json
+import io
+import os
+import tempfile
 import logging
 import re
 import sys
@@ -16,7 +19,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from playwright.sync_api import Page, sync_playwright, TimeoutError as PlaywrightTimeout
+from playwright.sync_api import Page, sync_playwright, Error as PlaywrightError
+from filelock import FileLock, Timeout as LockTimeout
 
 import config
 
@@ -62,49 +66,108 @@ class ApplicationRecord:
     gemini_reason: str = ""
 
 
-def load_sent_jobs() -> set[str]:
-    """Load set of job IDs we have already applied to."""
-    if not config.SENT_JOBS_FILE.exists():
-        return set()
+def _atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=path.parent)
     try:
-        data = json.loads(config.SENT_JOBS_FILE.read_text(encoding="utf-8"))
-        return set(data.get("job_ids", []))
-    except Exception as e:
-        logger.warning("Could not load sent_jobs: %s", e)
-        return set()
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staging, path)
+    finally:
+        Path(staging).unlink(missing_ok=True)
+
+
+def _write_json(path: Path, value) -> None:
+    _atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Unable to read state: {path.name}. Repair it before continuing.") from exc
+
+
+def load_sent_jobs() -> set[str]:
+    data = _read_json(config.SENT_JOBS_FILE, {"job_ids": []})
+    if not isinstance(data, dict) or not isinstance(data.get("job_ids"), list) or not all(isinstance(j, str) and j for j in data["job_ids"]):
+        raise ValueError("Invalid sent_jobs.json")
+    return set(data["job_ids"])
 
 
 def save_sent_jobs(job_ids: set[str]) -> None:
-    """Persist sent job IDs."""
-    config.SENT_JOBS_FILE.write_text(
-        json.dumps({"job_ids": list(job_ids), "updated": datetime.now().isoformat()}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _write_json(config.SENT_JOBS_FILE, {"job_ids": sorted(job_ids), "updated": datetime.now().isoformat()})
 
 
 def load_applications() -> list[dict]:
-    """Load existing applications list."""
-    if not config.APPLICATIONS_JSON.exists():
-        return []
-    try:
-        return json.loads(config.APPLICATIONS_JSON.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("Could not load applications: %s", e)
-        return []
+    data = _read_json(config.APPLICATIONS_JSON, [])
+    if not isinstance(data, list) or not all(isinstance(r, dict) and isinstance(r.get("job_id"), str) and r["job_id"] for r in data):
+        raise ValueError("Invalid applications.json")
+    return data
 
 
 def append_application(record: ApplicationRecord) -> None:
-    """Append one application and sync JSON + CSV."""
+    """JSON is authoritative; CSV is an atomically regenerated export."""
     apps = load_applications()
-    apps.append(asdict(record))
-    config.APPLICATIONS_JSON.write_text(json.dumps(apps, ensure_ascii=False, indent=2), encoding="utf-8")
-    # CSV append
-    write_csv_header = not config.APPLICATIONS_CSV.exists()
-    with open(config.APPLICATIONS_CSV, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["job_id", "title", "company", "location", "job_url", "applied_at", "gemini_score", "gemini_reason"])
-        if write_csv_header:
-            w.writeheader()
-        w.writerow(asdict(record))
+    if not any(row["job_id"] == record.job_id for row in apps):
+        apps.append(asdict(record))
+    _write_json(config.APPLICATIONS_JSON, apps)
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(ApplicationRecord.__dataclass_fields__), extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(apps)
+    _atomic_text(config.APPLICATIONS_CSV, output.getvalue())
+
+
+def load_pending_jobs() -> dict:
+    data = _read_json(config.PENDING_JOBS_FILE, {})
+    if not isinstance(data, dict) or not all(isinstance(row, dict) and row.get("job_id") == key for key, row in data.items()):
+        raise ValueError("Invalid pending_jobs.json")
+    return data
+
+
+def _blocked_ids() -> set[str]:
+    return load_sent_jobs() | {row["job_id"] for row in load_applications()} | set(load_pending_jobs())
+
+
+def attempt_application(job: JobItem, button, score: int, reason: str) -> None:
+    """Persist an uncertain attempt before any external click."""
+    pending = load_pending_jobs()
+    if job.job_id in _blocked_ids():
+        raise RuntimeError("Job already recorded or awaiting confirmation")
+    record = ApplicationRecord(
+        job_id=job.job_id, title=job.title, company=job.company,
+        location=job.location, job_url=job.job_url,
+        applied_at=datetime.now().isoformat(), gemini_score=score, gemini_reason=reason,
+    )
+    pending[job.job_id] = asdict(record)
+    _write_json(config.PENDING_JOBS_FILE, pending)
+    # A click alone is not proof of submission. On any failure the pending
+    # record remains and prevents automatic duplicate attempts.
+    button.click()
+
+
+def resolve_pending(job_id: str, *, confirmed: bool) -> None:
+    with FileLock(str(config.RUN_LOCK), timeout=0):
+        pending = load_pending_jobs()
+        if job_id not in pending:
+            raise ValueError("No matching pending job")
+        sent = load_sent_jobs()
+        applications = load_applications()
+        if confirmed:
+            record = ApplicationRecord(**pending[job_id])
+            record.applied_at = datetime.now().isoformat()
+            append_application(record)
+            sent.add(job_id)
+            save_sent_jobs(sent)
+        elif job_id in sent or any(row["job_id"] == job_id for row in applications):
+            raise ValueError("Cannot release a recorded confirmed application")
+        del pending[job_id]
+        _write_json(config.PENDING_JOBS_FILE, pending)
 
 
 def extract_job_id_from_url(url: str) -> str:
@@ -217,10 +280,17 @@ def goto_with_retry(page: Page, url: str) -> bool:
     """Navigate with retries and timeout."""
     for attempt in range(1, config.GOTO_RETRIES + 1):
         try:
-            page.goto(url, timeout=config.NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+            response = page.goto(url, timeout=config.NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
+            if response is not None and 400 <= response.status < 500:
+                logger.warning("Navigation rejected with HTTP %s; stopping", response.status)
+                return False
+            if response is not None and response.status >= 500:
+                if attempt < config.GOTO_RETRIES:
+                    time.sleep(config.GOTO_RETRY_DELAY_SEC)
+                continue
             page.wait_for_timeout(min(1000, config.PAGE_LOAD_WAIT_MS))
             return True
-        except PlaywrightTimeout as e:
+        except PlaywrightError as e:
             logger.warning("Goto attempt %s failed: %s", attempt, e)
             if attempt < config.GOTO_RETRIES:
                 time.sleep(config.GOTO_RETRY_DELAY_SEC)
@@ -247,9 +317,7 @@ def gemini_should_apply(title: str, company: str, location: str, raw_snippet: st
     if not config.GEMINI_API_KEY:
         return True, -1, ""
     try:
-        import google.generativeai as genai
-        genai.configure(api_key=config.GEMINI_API_KEY)
-        model = genai.GenerativeModel(config.GEMINI_MODEL)
+        from google import genai
         prompt = f"""You are a job application filter. Given this job:
 Title: {title}
 Company: {company}
@@ -258,31 +326,34 @@ Snippet: {raw_snippet[:500]}
 
 Rules: Prefer دورکاری (remote), گلستان, گرگان. Reject only if clearly irrelevant (e.g. unrelated field).
 Respond in JSON only: {{ "apply": true or false, "score": 0-100, "reason": "short reason in Persian or English" }}"""
-        for attempt in range(1, config.GEMINI_RETRIES + 1):
-            try:
-                resp = model.generate_content(prompt)
-                text = (resp.text or "").strip()
-                # Extract JSON
-                start = text.find("{")
-                end = text.rfind("}") + 1
-                if start >= 0 and end > start:
-                    obj = json.loads(text[start:end])
-                    apply = bool(obj.get("apply", True))
-                    score = int(obj.get("score", 50))
+        with genai.Client(api_key=config.GEMINI_API_KEY, http_options={"timeout": 30000}) as client:
+            for attempt in range(1, config.GEMINI_RETRIES + 1):
+                try:
+                    resp = client.models.generate_content(
+                        model=config.GEMINI_MODEL, contents=prompt,
+                        config={"response_mime_type": "application/json"},
+                    )
+                    obj = json.loads(resp.text or "")
+                    apply = obj.get("apply")
+                    score = obj.get("score")
+                    if type(apply) is not bool or type(score) is not int or not 0 <= score <= 100:
+                        raise ValueError("Invalid Gemini decision schema")
                     reason = str(obj.get("reason", ""))[:200]
                     return apply and score >= config.GEMINI_APPLY_THRESHOLD, score, reason
-            except Exception as e:
-                logger.debug("Gemini attempt %s: %s", attempt, e)
-                if attempt < config.GEMINI_RETRIES:
-                    time.sleep(config.GEMINI_RETRY_DELAY_SEC)
-        return True, -1, "gemini_error"
-    except ImportError:
-        logger.warning("google-generativeai not installed; skipping Gemini.")
-        return True, -1, ""
+                except Exception:
+                    logger.debug("Gemini attempt %s failed", attempt)
+                    if attempt < config.GEMINI_RETRIES:
+                        time.sleep(config.GEMINI_RETRY_DELAY_SEC)
+        return False, -1, "gemini_error"
+    except Exception:
+        logger.warning("Configured Gemini filter unavailable; application blocked.")
+        return False, -1, "gemini_unavailable"
 
 
 def save_page_html_for_debug(page: Page, prefix: str = "error") -> None:
     """Save current page HTML for debugging."""
+    if not config.DEBUG_HTML_ENABLED:
+        return
     try:
         path = config.DEBUG_HTML_DIR / f"{prefix}_{int(time.time())}.html"
         path.write_text(page.content(), encoding="utf-8")
@@ -291,9 +362,16 @@ def save_page_html_for_debug(page: Page, prefix: str = "error") -> None:
         logger.warning("Could not save debug HTML: %s", e)
 
 
-def run(dry_run: bool = False, headless: bool = True) -> None:
-    """Main run: open browser, ensure login, iterate recommended jobs, apply with filters."""
-    sent = load_sent_jobs()
+def run(dry_run: bool = True, headless: bool = True) -> None:
+    """Serialize runs; corrupted state blocks submissions before browser launch."""
+    with FileLock(str(config.RUN_LOCK), timeout=0):
+        _run(dry_run=dry_run, headless=headless)
+
+
+def _run(dry_run: bool, headless: bool) -> None:
+    sent = _blocked_ids()
+    if not dry_run and load_pending_jobs():
+        raise RuntimeError("Review pending applications before attempting another submission.")
     applied_this_run = 0
     skipped_filter = 0
     skipped_already = 0
@@ -309,23 +387,27 @@ def run(dry_run: bool = False, headless: bool = True) -> None:
             if not goto_with_retry(page, config.BASE_URL):
                 logger.error("Failed to open base URL")
                 save_page_html_for_debug(page, "goto_fail")
-                return
+                raise RuntimeError("Failed to open base URL")
             if not check_logged_in(page):
                 logger.warning("Not logged in. Please log in in the browser window and press Enter here when done.")
                 if not headless:
                     input()
+                    if not check_logged_in(page):
+                        raise RuntimeError("Login not confirmed")
                 else:
                     logger.error("Cannot wait for login in headless mode. Run without --headless to log in.")
-                    return
+                    raise RuntimeError("Login required")
             if not goto_with_retry(page, config.RECOMMENDED_JOBS_URL):
                 logger.error("Failed to open recommended jobs")
                 save_page_html_for_debug(page, "recommended_fail")
-                return
+                raise RuntimeError("Failed to open recommended jobs")
 
             for page_num in range(1, config.MAX_PAGES + 1):
                 page.wait_for_timeout(config.PAGE_LOAD_WAIT_MS)
                 cards = collect_job_cards(page)
-                buttons_by_id = {jid: btn for jid, btn in get_apply_buttons(page)}
+                buttons_by_id = {}
+                for jid, btn in get_apply_buttons(page):
+                    buttons_by_id.setdefault(jid, []).append(btn)
 
                 for job in cards:
                     if job.job_id in sent:
@@ -342,50 +424,25 @@ def run(dry_run: bool = False, headless: bool = True) -> None:
                         skipped_filter += 1
                         logger.info("Gemini skip: %s | %s | %s", job.title, score, reason)
                         continue
-                    btn = buttons_by_id.get(job.job_id)
-                    if not btn:
+                    buttons = buttons_by_id.get(job.job_id, [])
+                    if len(buttons) != 1:
                         continue
                     if dry_run:
                         logger.info("[DRY-RUN] Would apply: %s | %s | %s", job.title, job.company, job.location)
                         applied_this_run += 1
-                        sent.add(job.job_id)
-                        append_application(
-                            ApplicationRecord(
-                                job_id=job.job_id,
-                                title=job.title,
-                                company=job.company,
-                                location=job.location,
-                                job_url=job.job_url,
-                                applied_at=datetime.now().isoformat(),
-                                gemini_score=score,
-                                gemini_reason=reason,
-                            )
-                        )
+                        sent.add(job.job_id)  # in-memory deduplication only
                         continue
-                    try:
-                        btn.click()
-                        page.wait_for_timeout(1500)
-                        sent.add(job.job_id)
-                        append_application(
-                            ApplicationRecord(
-                                job_id=job.job_id,
-                                title=job.title,
-                                company=job.company,
-                                location=job.location,
-                                job_url=job.job_url,
-                                applied_at=datetime.now().isoformat(),
-                                gemini_score=score,
-                                gemini_reason=reason,
-                            )
-                        )
-                        applied_this_run += 1
-                        logger.info("Applied: %s | %s", job.title, job.company)
-                    except Exception as e:
-                        errors += 1
-                        logger.exception("Error applying to %s: %s", job.job_id, e)
-                        save_page_html_for_debug(page, "apply_error")
+                    # Re-resolve the button immediately before the action.
+                    matches = [button for jid, button in get_apply_buttons(page) if jid == job.job_id]
+                    if len(matches) != 1:
+                        continue
+                    attempt_application(job, matches[0], score, reason)
+                    logger.warning("Application attempt recorded as pending for %s; verify on JobVision before continuing.", job.job_id)
+                    # No verified success signal is available in this integration.
+                    # Stop after one uncertain external action, rather than
+                    # claiming a successful application or repeating clicks.
+                    return
 
-                save_sent_jobs(sent)
                 # Next page: pagination has listitem with links "1", "2", "3", "آخرین"
                 next_page_num = page_num + 1
                 next_link = page.locator("listitem >> a").nth(next_page_num - 1)
@@ -399,22 +456,39 @@ def run(dry_run: bool = False, headless: bool = True) -> None:
         except Exception as e:
             logger.exception("Run error: %s", e)
             save_page_html_for_debug(page, "run_error")
+            raise
         finally:
             browser.close()
 
     # Summary
     logger.info(
-        "Summary: applied=%s, skipped_filter=%s, skipped_already=%s, errors=%s",
+        "Summary: previewed=%s, skipped_filter=%s, skipped_already=%s, errors=%s",
         applied_this_run, skipped_filter, skipped_already, errors,
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="JobVision Auto-Apply (دورکاری، گلستان، گرگان)")
-    parser.add_argument("--dry-run", action="store_true", help="Do not click apply; only log and record")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview only (default); do not change application records")
+    mode.add_argument("--apply", action="store_true", help="Explicitly attempt one submission, then require manual review")
+    mode.add_argument("--confirm-job", metavar="ID", help="Mark a pending job confirmed after checking JobVision")
+    mode.add_argument("--release-pending", metavar="ID", help="Release a pending job only after verifying no application was sent")
     parser.add_argument("--headless", action="store_true", default=False, help="Run browser headless")
     args = parser.parse_args()
-    run(dry_run=args.dry_run, headless=args.headless)
+    try:
+        if args.confirm_job:
+            resolve_pending(args.confirm_job, confirmed=True)
+        elif args.release_pending:
+            resolve_pending(args.release_pending, confirmed=False)
+        else:
+            run(dry_run=not args.apply, headless=args.headless)
+    except LockTimeout:
+        logger.error("Another JobVision operation is running.")
+        raise SystemExit(1) from None
+    except Exception as exc:
+        logger.error("Operation failed: %s", exc)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
