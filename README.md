@@ -1,5 +1,10 @@
 # JobVision Auto-Apply
 
+[![CI](https://github.com/dibbed/jobvision-auto-apply/actions/workflows/ci.yml/badge.svg)](https://github.com/dibbed/jobvision-auto-apply/actions/workflows/ci.yml)
+
+Preview JobVision listings with optional Gemini matching. The default does not submit applications; live attempts require explicit action and manual reconciliation. No open-source license is currently granted.
+
+
 اتوماسیون ارسال رزومه به **مشاغل پیشنهادی** جاب‌ویژن با فیلتر **دورکاری، گلستان و گرگان**.
 
 ## پیش‌نیاز
@@ -52,3 +57,5 @@ python jobvision_auto_apply.py --confirm-job 123456
 ثابت‌ها در `config.py` (مثلاً تعداد صفحه، تایم‌اوت، آستانه امتیاز Gemini).
 
 SDK فعلی `google-genai` است. مدل با `GEMINI_MODEL` قابل تنظیم است؛ پیش‌فرض alias رسمی `gemini-flash-latest` است که ممکن است با تغییر نسخه مدل تغییر کند. دسترسی واقعی به مدل با کلید کاربر در این تست‌ها بررسی نشده است. [راهنمای SDK](https://ai.google.dev/gemini-api/docs/migrate)
+
+[Start here: use cases, examples and limitations](docs/START_HERE.md)
