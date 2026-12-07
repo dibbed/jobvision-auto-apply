@@ -15,6 +15,8 @@ import logging
 import re
 import sys
 import time
+import unicodedata
+from urllib.parse import urlsplit, urljoin
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -170,28 +172,63 @@ def resolve_pending(job_id: str, *, confirmed: bool) -> None:
         _write_json(config.PENDING_JOBS_FILE, pending)
 
 
+def _service_url(url: str) -> bool:
+    if not isinstance(url, str) or not url or "\\" in url or any(ord(c) < 32 for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme == "https"
+                and parsed.hostname in {"jobvision.ir", "www.jobvision.ir"}
+                and parsed.port in (None, 443)
+                and parsed.username is None and parsed.password is None)
+    except ValueError:
+        return False
+
+
 def extract_job_id_from_url(url: str) -> str:
-    """Extract numeric job ID from JobVision URL e.g. /jobs/1307881/..."""
-    m = re.search(r"/jobs/(\d+)", url or "")
-    return m.group(1) if m else ""
+    """Accept only a numeric job path on the expected HTTPS service."""
+    if not isinstance(url, str) or not url or "\\" in url or any(ord(c) < 32 for c in url):
+        return ""
+    if url.startswith("/") and not url.startswith("//"):
+        url = urljoin(config.BASE_URL, url)
+    if not _service_url(url):
+        return ""
+    match = re.match(r"^/jobs/([0-9]+)(?:/|$)", urlsplit(url).path)
+    return match.group(1) if match else ""
+
+
+def _normalized(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text or "").translate(str.maketrans({
+        "ي": "ی", "ى": "ی", "ك": "ک", "\u200c": " ", "\u200d": " "
+    })).casefold()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_intern(text: str) -> bool:
+    return bool(re.search(r"\b(?:intern|internship|internships)\b|کار\s*آموز", text))
+
+
+def _is_remote(text: str) -> bool:
+    remote = r"(?:دور\s*کاری|غیر\s*حضوری|\bremote\b|ریموت)"
+    negative = (r"(?:بدون\s*(?:امکان\s*)?|عدم\s*(?:امکان\s*)?|\bnot\s+|\bno\s+)"
+                + remote + r"|" + remote + r"\s*(?:ندارد|نیست|ممنوع|sensing\b)")
+    return bool(re.search(remote, text)) and not re.search(negative, text)
+
+
+def _is_local(text: str) -> bool:
+    return any(re.search(r"(?<!\w)" + re.escape(_normalized(kw)) + r"(?!\w)", text)
+               for kw in config.ACCEPTED_LOCATION_KEYWORDS if _normalized(kw) != "دورکاری")
 
 
 def job_matches_location_filter(location_text: str, title: str) -> tuple[bool, str]:
-    """
-    Return (matches, reason). Accept only if location/title contains
-    دورکاری، گلستان، or گرگان; skip کارآموز/Intern.
-    """
-    combined = (location_text or "") + " " + (title or "")
-    combined_lower = combined.lower()
-    if any(k in combined_lower for k in ("intern", "کارآموز")):
+    location, title = _normalized(location_text), _normalized(title)
+    if _is_intern(location + " " + title):
         return False, "skip: internship"
-    for kw in config.ACCEPTED_LOCATION_KEYWORDS:
-        if kw in (location_text or "") or kw in (title or ""):
-            return True, f"accept: {kw}"
-    # Also accept if "دورکاری" appears in raw text (e.g. in benefits)
-    if "دورکاری" in combined:
-        return True, "accept: دورکاری"
-    return False, "skip: not in accepted locations (دورکاری، گلستان، گرگان)"
+    if _is_local(location):
+        return True, "accept: local"
+    if _is_remote(location + " " + title):
+        return True, "accept: remote"
+    return False, "skip: not in accepted locations"
 
 
 def collect_job_cards(page: Page) -> list[JobItem]:
@@ -210,12 +247,12 @@ def collect_job_cards(page: Page) -> list[JobItem]:
             if "/jobs/" not in href:
                 continue
             title = node.inner_text().strip() or ""
-            if not title or any(skip in title for skip in config.SKIP_TITLE_KEYWORDS):
+            if not title or _is_intern(_normalized(title)):
                 continue
             job_id = extract_job_id_from_url(href)
             if not job_id:
                 continue
-            full_url = href if href.startswith("http") else config.BASE_URL + href
+            full_url = urljoin(config.BASE_URL, href)
             # Find parent card container to get company + location
             card = node.locator("xpath=ancestor::*[.//button[contains(., 'ارسال رزومه')]][1]").first
             if card.count() == 0:
@@ -230,13 +267,12 @@ def collect_job_cards(page: Page) -> list[JobItem]:
                 for line in lines:
                     if line == title:
                         continue
-                    if not company and len(line) < 80:
+                    normalized = _normalized(line)
+                    if (_is_local(normalized) or _is_remote(normalized) or
+                        re.search(r"گرگان|گلستان|تهران|مشهد|دور\s*کاری|پاره\s*وقت|تمام\s*وقت|حضوری|remote", normalized)):
+                        location = (location + " " + line).strip()
+                    elif not company and len(line) < 80:
                         company = line
-                        continue
-                    if any(c in line for c in ["گرگان", "گلستان", "تهران", "مشهد", "دورکاری", "پاره وقت", "تمام وقت"]):
-                        location = line
-                    if "دورکاری" in line:
-                        location = (location or "") + " " + line
             job_item = JobItem(
                 title=title,
                 company=company or "—",
@@ -245,9 +281,9 @@ def collect_job_cards(page: Page) -> list[JobItem]:
                 job_id=job_id,
                 raw_text=raw_text,
             )
-            matches, reason = job_matches_location_filter(location + " " + raw_text, title)
-            job_item.is_remote = "دورکاری" in (location + raw_text)
-            job_item.is_golestan_or_gorgan = "گلستان" in (location + raw_text) or "گرگان" in (location + raw_text)
+            matches, reason = job_matches_location_filter(location, title)
+            job_item.is_remote = _is_remote(_normalized(location + " " + title))
+            job_item.is_golestan_or_gorgan = _is_local(_normalized(location))
             job_item.match_reason = reason
             if matches:
                 items.append(job_item)
@@ -266,11 +302,11 @@ def get_apply_buttons(page: Page) -> list[tuple[str, any]]:
         try:
             card = btn.locator("xpath=ancestor::*[.//a[contains(@href,'/jobs/')]][1]").first
             if card.count() > 0:
-                link = card.locator('a[href*="/jobs/"]').first
-                href = link.get_attribute("href") or ""
-                jid = extract_job_id_from_url(href)
-                if jid:
-                    results.append((jid, btn))
+                links = card.locator('a[href*="/jobs/"]')
+                ids = {extract_job_id_from_url(links.nth(j).get_attribute("href") or "")
+                       for j in range(links.count())}
+                if len(ids) == 1 and "" not in ids:
+                    results.append((next(iter(ids)), btn))
         except Exception:
             continue
     return results
@@ -278,6 +314,8 @@ def get_apply_buttons(page: Page) -> list[tuple[str, any]]:
 
 def goto_with_retry(page: Page, url: str) -> bool:
     """Navigate with retries and timeout."""
+    if not _service_url(url):
+        return False
     for attempt in range(1, config.GOTO_RETRIES + 1):
         try:
             response = page.goto(url, timeout=config.NAVIGATION_TIMEOUT_MS, wait_until="domcontentloaded")
@@ -288,6 +326,9 @@ def goto_with_retry(page: Page, url: str) -> bool:
                 if attempt < config.GOTO_RETRIES:
                     time.sleep(config.GOTO_RETRY_DELAY_SEC)
                 continue
+            if response is None or not _service_url(page.url):
+                logger.warning("Navigation did not establish the expected service origin")
+                return False
             page.wait_for_timeout(min(1000, config.PAGE_LOAD_WAIT_MS))
             return True
         except PlaywrightError as e:

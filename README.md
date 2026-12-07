@@ -59,3 +59,9 @@ python jobvision_auto_apply.py --confirm-job 123456
 SDK فعلی `google-genai` است. مدل با `GEMINI_MODEL` قابل تنظیم است؛ پیش‌فرض alias رسمی `gemini-flash-latest` است که ممکن است با تغییر نسخه مدل تغییر کند. دسترسی واقعی به مدل با کلید کاربر در این تست‌ها بررسی نشده است. [راهنمای SDK](https://ai.google.dev/gemini-api/docs/migrate)
 
 [Start here: use cases, examples and limitations](docs/START_HERE.md)
+
+## Filtering and navigation safety
+
+Location matching normalizes Persian/Arabic variants, recognizes whole-word internship terms, and rejects explicit remote-work negations. Job links require the expected HTTPS service origin and valid numeric job paths. Ambiguous button-to-job mappings and unexpected navigation origins are rejected. The location extraction remains a DOM heuristic, not a guarantee of matching live job listings. Synthetic labelled cases validate rule behavior, not Gemini accuracy or real-world recruitment performance.
+
+See [local validation evidence](docs/VALIDATION_20261207.md).

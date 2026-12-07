@@ -173,5 +173,5 @@ def test_parallel_run_rejected_before_browser(monkeypatch):
 def test_http_429_is_not_retried():
     page=MagicMock()
     page.goto.return_value.status=429
-    assert app.goto_with_retry(page,"https://example.invalid") is False
+    assert app.goto_with_retry(page,"https://jobvision.ir") is False
     page.goto.assert_called_once()
